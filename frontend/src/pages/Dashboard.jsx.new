@@ -1,0 +1,284 @@
+import React, { useEffect, useState } from "react";
+import ErrorBoundary from '../components/ErrorBoundary';
+import { getSummary, getInsights, chatWithAI } from '../ai/aiApi';
+import axios from 'axios';
+import './Dashboard.css';
+
+// Create axios instance for task API
+const taskApi = axios.create({
+  baseURL: 'http://localhost:3001',
+  withCredentials: true,
+  headers: {
+    'Content-Type': 'application/json',
+  },
+});
+
+const Dashboard = () => {
+  // State for AI chat
+  const [aiResponse, setAiResponse] = useState("");
+  const [openChat, setOpenChat] = useState(false);
+  const [chatInput, setChatInput] = useState("");
+  const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState(null);
+  
+  // State for tasks
+  const [tasks, setTasks] = useState([]);
+  const [isLoadingTasks, setIsLoadingTasks] = useState(false);
+  const [taskError, setTaskError] = useState(null);
+
+  // State for summary data
+  const [summary, setSummary] = useState({});
+  const [recent, setRecent] = useState([]);
+  const [alerts, setAlerts] = useState({});
+
+  // Fetch tasks from the server
+  const fetchTasks = async () => {
+    setIsLoadingTasks(true);
+    setTaskError(null);
+    try {
+      const response = await taskApi.get('/api/dashboard/recent');
+      setTasks(response.data.records || []);
+    } catch (err) {
+      console.error('Error fetching tasks:', err);
+      setTaskError('Failed to load tasks');
+      setTasks([]);
+    } finally {
+      setIsLoadingTasks(false);
+    }
+  };
+
+  // Fetch summary data
+  const fetchSummary = async () => {
+    try {
+      const data = await getSummary();
+      setSummary(data.summary || {});
+    } catch (err) {
+      console.error("Error fetching summary:", err);
+      setError("Failed to load summary data");
+      setSummary({});
+    }
+  };
+
+  // AI Chat handlers
+  const handleAISummary = async () => {
+    try {
+      setAiResponse("Generating summary...");
+      const data = await getSummary();
+      setAiResponse(data.summary || "No AI summary available.");
+    } catch (err) {
+      console.error("AI Summary error:", err);
+      setAiResponse("Failed to generate AI summary. Please try again.");
+    }
+  };
+
+  const handleAIInsights = async () => {
+    try {
+      setAiResponse("Generating insights...");
+      const data = await getInsights();
+      setAiResponse(data.insights || "No insights available.");
+    } catch (err) {
+      console.error("AI Insights error:", err);
+      setAiResponse("Failed to generate insights. Please try again.");
+    }
+  };
+
+  const handleAIChat = async () => {
+    if (!chatInput.trim()) return;
+    try {
+      const userMessage = chatInput;
+      setChatInput("");
+      setAiResponse(prev => prev ? `${prev}\n\nYou: ${userMessage}\nAI: Thinking...` : `You: ${userMessage}\nAI: Thinking...`);
+      
+      const data = await chatWithAI(userMessage);
+      
+      setAiResponse(prev => {
+        const base = prev ? prev.split('\nAI: Thinking...')[0] : '';
+        return `${base}\nAI: ${data.reply || "No response from AI."}`;
+      });
+    } catch (err) {
+      console.error("AI Chat error:", err);
+      setAiResponse(prev => `${prev}\nAI: Failed to send message. Please try again.`);
+    }
+  };
+
+  // Initialize dashboard data
+  useEffect(() => {
+    const initializeDashboard = async () => {
+      try {
+        await Promise.all([
+          fetchSummary(),
+          fetchTasks()
+        ]);
+      } catch (err) {
+        setError("Failed to load dashboard data");
+        console.error("Dashboard initialization error:", err);
+      } finally {
+        setIsLoading(false);
+      }
+    };
+
+    initializeDashboard();
+  }, []);
+
+  // Helper function to get priority color
+  const getPriorityColor = (priority) => {
+    switch ((priority || '').toLowerCase()) {
+      case 'high':
+        return 'priority-high';
+      case 'medium':
+        return 'priority-medium';
+      case 'low':
+        return 'priority-low';
+      default:
+        return '';
+    }
+  };
+
+  // Helper function to get status color
+  const getStatusColor = (status) => {
+    switch ((status || '').toLowerCase()) {
+      case 'completed':
+        return 'status-completed';
+      case 'in progress':
+        return 'status-in-progress';
+      case 'not started':
+        return 'status-not-started';
+      default:
+        return '';
+    }
+  };
+
+  if (error) {
+    return (
+      <div className="error-message">
+        {error}
+      </div>
+    );
+  }
+
+  if (isLoading) {
+    return <div className="loading">Loading dashboard...</div>;
+  }
+
+  return (
+    <ErrorBoundary>
+      <div className="dashboard-container">
+        {/* Tasks Section */}
+        <div className="tasks-section">
+          <h2>Recent Tasks</h2>
+          {isLoadingTasks ? (
+            <div className="loading">Loading tasks...</div>
+          ) : taskError ? (
+            <div className="error">{taskError}</div>
+          ) : tasks.length > 0 ? (
+            <div className="tasks-table-container">
+              <table className="tasks-table">
+                <thead>
+                  <tr>
+                    <th>Task Name</th>
+                    <th>Priority</th>
+                    <th>Status</th>
+                    <th>Assigned To</th>
+                    <th>Due Date</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {tasks.map((task) => (
+                    <tr key={task.Id}>
+                      <td>{task.Subject || 'No subject'}</td>
+                      <td>
+                        <span className={`priority-badge ${getPriorityColor(task.Priority)}`}>
+                          {task.Priority || 'Not specified'}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={`status-badge ${getStatusColor(task.Status)}`}>
+                          {task.Status || 'Not specified'}
+                        </span>
+                      </td>
+                      <td>{task.Owner?.Name || 'Unassigned'}</td>
+                      <td>{task.ActivityDate ? new Date(task.ActivityDate).toLocaleDateString() : 'No due date'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="no-tasks">No tasks found</div>
+          )}
+        </div>
+
+        {/* AI Assistance Section */}
+        <div className="ai-assistance">
+          <h2>AI Assistance</h2>
+          <div className="ai-buttons">
+            <button 
+              className="ai-button"
+              onClick={handleAISummary}
+              disabled={isLoading}
+            >
+              {isLoading ? 'Loading...' : 'Generate AI Summary'}
+            </button>
+            <button 
+              className="ai-button"
+              onClick={handleAIInsights}
+              disabled={isLoading}
+            >
+              Get AI Insights
+            </button>
+            <button 
+              className="ai-button"
+              onClick={() => setOpenChat(!openChat)}
+            >
+              {openChat ? 'Close Chat' : 'Open AI Chat'}
+            </button>
+          </div>
+
+          {aiResponse && (
+            <div className="ai-response">
+              <h3>AI Response:</h3>
+              <div className="ai-response-content">
+                {aiResponse.split('\n').map((line, i) => (
+                  <p key={i}>{line}</p>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {openChat && (
+            <div className="ai-chat">
+              <div className="chat-messages">
+                <div className="message ai-message">
+                  <p>Hello! How can I assist you today?</p>
+                </div>
+                {aiResponse && (
+                  <div className="message user-message">
+                    <p>{aiResponse}</p>
+                  </div>
+                )}
+              </div>
+              <div className="chat-input">
+                <input
+                  type="text"
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  onKeyPress={(e) => e.key === 'Enter' && handleAIChat()}
+                  placeholder="Type your message..."
+                  disabled={isLoading}
+                />
+                <button 
+                  onClick={handleAIChat}
+                  disabled={isLoading || !chatInput.trim()}
+                >
+                  {isLoading ? 'Sending...' : 'Send'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </ErrorBoundary>
+  );
+};
+
+export default Dashboard;

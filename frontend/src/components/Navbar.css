@@ -1,0 +1,52 @@
+/* NAVBAR BASE */
+.navbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #1e1e1e;
+  padding: 15px 30px;
+  color: white;
+  position: sticky;
+  top: 0;
+  z-index: 1000;
+}
+
+/* BRAND */
+.brand-link {
+  text-decoration: none;
+  color: white;
+}
+
+.nav-links {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+/* DEFAULT LINK */
+.nav-link {
+  color: #e2e2e2;
+  text-decoration: none;
+  font-size: 15px;
+  font-weight: 500;
+  padding: 10px 18px;
+  border-radius: 10px;
+  transition: background 0.25s;
+}
+
+/* HOVER */
+.nav-link:hover {
+  background: #2a2a2a;
+}
+
+/* ACTIVE (PERMANENT highlight like ChatGPT) */
+.nav-link.active {
+  background: #343434;
+  color: white;
+  font-weight: 600;
+}
+
+/* ACTIVE does NOT disappear on hover */
+.nav-link.active:hover {
+  background: #343434 !important;
+}
