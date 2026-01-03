@@ -302,12 +302,16 @@ const UserWorkStatusReport = () => {
       ];
 
       // Add the table rows to the document
-      doc.sections[0].children.push(...tableRows);
+      if (doc.sections && doc.sections[0] && doc.sections[0].children) {
+        doc.sections[0].children.push(...tableRows);
+      }
     } else {
       // No tasks message
-      doc.sections[0].children.push(
-        new Paragraph({ text: 'No tasks found.' })
-      );
+      if (doc.sections && doc.sections[0] && doc.sections[0].children) {
+        doc.sections[0].children.push(
+          new Paragraph({ text: 'No tasks found.' })
+        );
+      }
     }
 
     const blob = await Packer.toBlob(doc);

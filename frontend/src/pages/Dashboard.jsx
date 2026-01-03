@@ -18,25 +18,43 @@ const taskApi = axios.create({
 class TaskSimilarityAnalyzer {
   constructor() {
     this.embeddingCache = new Map();
-    this.similarityThreshold = 0.7; // Threshold for considering tasks similar
+    this.similarityThreshold = 0.5; // Reduced threshold for better recall
+    this.stopWords = new Set(['the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'from', 'as', 'is', 'was', 'are', 'were', 'be', 'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did', 'will', 'would', 'could', 'should', 'may', 'might', 'must', 'can', 'this', 'that', 'these', 'those', 'i', 'you', 'he', 'she', 'it', 'we', 'they', 'me', 'him', 'her', 'us', 'them']);
   }
 
-  // Generate semantic embeddings for task descriptions using LLaMA
+  // Preprocess text for better embedding quality
+  preprocessText(text) {
+    return text
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ') // Remove special characters
+      .replace(/\s+/g, ' ') // Normalize whitespace
+      .split(' ')
+      .filter(word => word.length > 2 && !this.stopWords.has(word))
+      .join(' ')
+      .trim();
+  }
+
+  // Generate semantic embeddings for task descriptions using improved LLaMA model
   async generateEmbedding(text) {
+    const preprocessedText = this.preprocessText(text);
+    if (!preprocessedText) {
+      return this.generateFallbackEmbedding(text);
+    }
+
     // Check cache first
-    const cacheKey = text.toLowerCase().trim();
+    const cacheKey = preprocessedText;
     if (this.embeddingCache.has(cacheKey)) {
       return this.embeddingCache.get(cacheKey);
     }
 
     try {
-      // Call AI API to generate embedding using LLaMA
+      // Call AI API to generate embedding using improved LLaMA model
       const response = await fetch('http://localhost:3001/api/ai/embedding', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text: preprocessedText }),
         credentials: 'include'
       });
 
@@ -52,26 +70,35 @@ class TaskSimilarityAnalyzer {
       return embedding;
     } catch (error) {
       console.error('Error generating embedding:', error);
-      // Fallback: generate simple hash-based embedding
-      return this.generateFallbackEmbedding(text);
+      // Fallback: generate improved hash-based embedding
+      return this.generateFallbackEmbedding(preprocessedText);
     }
   }
 
-  // Fallback embedding generation when AI is unavailable
+  // Improved fallback embedding generation using TF-IDF inspired approach
   generateFallbackEmbedding(text) {
     const words = text.toLowerCase().split(/\s+/).filter(word => word.length > 2);
-    const embedding = new Array(384).fill(0); // Standard embedding size
+    const embedding = new Array(384).fill(0);
+    const wordFreq = new Map();
     
+    // Calculate word frequencies
+    words.forEach(word => {
+      wordFreq.set(word, (wordFreq.get(word) || 0) + 1);
+    });
+    
+    // Generate embedding with weighted word contributions
     words.forEach((word, index) => {
       const hash = this.hashCode(word);
+      const weight = Math.log(1 + wordFreq.get(word)); // TF-IDF inspired weighting
+      
       for (let i = 0; i < embedding.length; i++) {
-        embedding[i] += Math.sin(hash + i + index) / words.length;
+        embedding[i] += weight * Math.sin(hash + i + index) / Math.sqrt(words.length);
       }
     });
     
     // Normalize the embedding
     const magnitude = Math.sqrt(embedding.reduce((sum, val) => sum + val * val, 0));
-    return embedding.map(val => val / magnitude);
+    return magnitude > 0 ? embedding.map(val => val / magnitude) : embedding;
   }
 
   hashCode(str) {
@@ -110,14 +137,14 @@ class TaskSimilarityAnalyzer {
     return dotProduct / (magnitude1 * magnitude2);
   }
 
-  // Find similar tasks for a given task
+  // Find similar tasks for a given task with improved scoring
   async findSimilarTasks(targetTask, allTasks, maxResults = 5) {
     if (!targetTask || !allTasks || allTasks.length === 0) {
       return [];
     }
 
-    // Generate embedding for the target task
-    const targetText = `${targetTask.subject || ''} ${targetTask.description || ''}`.trim();
+    // Generate embedding for the target task with better text combination
+    const targetText = this.combineTaskText(targetTask);
     if (!targetText) {
       return [];
     }
@@ -131,19 +158,22 @@ class TaskSimilarityAnalyzer {
         continue; // Skip self-comparison
       }
 
-      const taskText = `${task.subject || ''} ${task.description || ''}`.trim();
+      const taskText = this.combineTaskText(task);
       if (!taskText) {
         continue;
       }
 
       const taskEmbedding = await this.generateEmbedding(taskText);
       const similarity = this.calculateCosineSimilarity(targetEmbedding, taskEmbedding);
+      
+      // Apply additional scoring factors
+      const adjustedSimilarity = this.adjustSimilarity(targetTask, task, similarity);
 
-      if (similarity >= this.similarityThreshold) {
+      if (adjustedSimilarity >= this.similarityThreshold) {
         similarities.push({
           task,
-          similarity,
-          similarityPercentage: Math.round(similarity * 100)
+          similarity: adjustedSimilarity,
+          similarityPercentage: Math.round(adjustedSimilarity * 100)
         });
       }
     }
@@ -152,6 +182,33 @@ class TaskSimilarityAnalyzer {
     return similarities
       .sort((a, b) => b.similarity - a.similarity)
       .slice(0, maxResults);
+  }
+
+  // Combine task text fields with better weighting
+  combineTaskText(task) {
+    const subject = (task.subject || '').trim();
+    const description = (task.description || '').trim();
+    
+    // Give more weight to subject by repeating it
+    return `${subject} ${subject} ${description}`.trim();
+  }
+
+  // Adjust similarity based on additional factors
+  adjustSimilarity(targetTask, candidateTask, baseSimilarity) {
+    let adjusted = baseSimilarity;
+    
+    // Boost similarity for same priority tasks
+    if (targetTask.priority === candidateTask.priority) {
+      adjusted += 0.05;
+    }
+    
+    // Boost similarity for tasks with similar status
+    if (targetTask.status === candidateTask.status) {
+      adjusted += 0.03;
+    }
+    
+    // Ensure similarity doesn't exceed 1.0
+    return Math.min(adjusted, 1.0);
   }
 
   // Batch process all tasks to find all similar task groups
@@ -312,14 +369,14 @@ const handleAIInsights = async () => {
   };
 
   const getSimilarityColor = (percentage) => {
-    if (percentage >= 85) return '#22c55e'; // High similarity - green
-    if (percentage >= 75) return '#f59e0b'; // Medium similarity - amber
+    if (percentage >= 70) return '#22c55e'; // High similarity - green
+    if (percentage >= 55) return '#f59e0b'; // Medium similarity - amber
     return '#ef4444'; // Low similarity - red
   };
 
   const getSimilarityLabel = (percentage) => {
-    if (percentage >= 85) return 'Very Similar';
-    if (percentage >= 75) return 'Similar';
+    if (percentage >= 70) return 'Very Similar';
+    if (percentage >= 55) return 'Similar';
     return 'Possibly Related';
   };
 
@@ -599,6 +656,7 @@ const handleAIInsights = async () => {
               { title: 'Completed', value: summary?.completedTasks || 0 },
               { title: 'Pending', value: summary?.pendingTasks || 0 },
               { title: 'In Progress', value: summary?.inProgressTasks || 0 },
+              { title: 'Not Started', value: summary?.notStartedTasks || 0 },
               { 
                 title: 'Overdue', 
                 value: summary?.overdueTasks || 0, 

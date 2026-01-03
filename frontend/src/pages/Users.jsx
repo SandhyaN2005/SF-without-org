@@ -7,6 +7,7 @@ function Users() {
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [createLoading, setCreateLoading] = useState(false);
   const [createError, setCreateError] = useState("");
+  const [isSalesforceAuthed, setIsSalesforceAuthed] = useState(true);
   const [newUser, setNewUser] = useState({
     name: "",
     email: "",
@@ -14,15 +15,32 @@ function Users() {
   });
 
   useEffect(() => {
+    // Check if user is authenticated with Salesforce
     fetch("http://localhost:3001/api/users")
-      .then((res) => res.json())
+      .then((res) => {
+        if (res.status === 401) {
+          setIsSalesforceAuthed(false);
+          setError("Not authenticated with Salesforce. Please log in first.");
+          setLoading(false);
+          return null;
+        }
+        return res.json();
+      })
       .then((data) => {
-        if (!data.success) throw new Error("API Error");
-        setUsers(data.users); // IMPORTANT FIX
+        if (!data) return;
+        if (Array.isArray(data)) {
+          setUsers(data); // Handle direct array response
+        } else if (data.success && data.users) {
+          setUsers(data.users); // Handle success object response
+        } else if (data.error) {
+          throw new Error(data.error);
+        } else {
+          throw new Error("Invalid response format");
+        }
         setLoading(false);
       })
       .catch((err) => {
-        setError("Failed to fetch users");
+        setError(`Failed to fetch users: ${err.message}`);
         setLoading(false);
       });
   }, []);
@@ -32,7 +50,30 @@ function Users() {
     setCreateLoading(true);
     setCreateError("");
 
+    // Validate inputs
+    if (!newUser.name.trim()) {
+      setCreateError("Name is required");
+      setCreateLoading(false);
+      return;
+    }
+
+    if (!newUser.email.trim()) {
+      setCreateError("Email is required");
+      setCreateLoading(false);
+      return;
+    }
+
+    // Validate username format
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(newUser.username)) {
+      setCreateError("Username must be in email format (e.g., user@example.com)");
+      setCreateLoading(false);
+      return;
+    }
+
     try {
+      console.log("📤 Sending user creation request:", newUser);
+      
       const response = await fetch("http://localhost:3001/api/users", {
         method: "POST",
         headers: {
@@ -41,13 +82,20 @@ function Users() {
         body: JSON.stringify(newUser),
       });
 
-      const data = await response.json();
+      console.log("📥 Response status:", response.status);
       
-      if (data.success) {
+      const data = await response.json();
+      console.log("📥 Response data:", data);
+      
+      if (response.ok && (data.success || data.user || data.id)) {
+        console.log("✅ User created successfully!");
+        
         // Refresh the users list
         const usersResponse = await fetch("http://localhost:3001/api/users");
         const usersData = await usersResponse.json();
-        if (usersData.success) {
+        if (Array.isArray(usersData)) {
+          setUsers(usersData);
+        } else if (usersData.success && usersData.users) {
           setUsers(usersData.users);
         }
         
@@ -55,11 +103,28 @@ function Users() {
         setNewUser({ name: "", email: "", username: "" });
         setShowCreateForm(false);
         setCreateError("");
+        alert("✅ User created successfully!");
       } else {
-        setCreateError(data.error || "Failed to create user");
+        console.error("❌ API returned error:", data);
+        console.error("Response status:", response.status);
+        console.error("Full response:", response);
+        const errorMsg = data.error || data.message || data.details || "Failed to create user";
+        if (errorMsg.includes("Not authorized")) {
+          setCreateError("Not authorized with Salesforce. Please log in via the Login page first.");
+        } else {
+          // Show full details if available
+          setCreateError(`${errorMsg}${data.details ? ` - ${data.details}` : ''}`);
+        }
       }
     } catch (err) {
-      setCreateError("Failed to create user. Please try again.");
+      console.error("❌ Network error:", err);
+      console.error("Error message:", err.message);
+      const errorMsg = err.message || "Failed to create user";
+      if (errorMsg.includes("401") || errorMsg.includes("unauthorized") || errorMsg.includes("Not authorized")) {
+        setCreateError("Not authorized with Salesforce. Please log in via the Login page.");
+      } else {
+        setCreateError(`Error: ${errorMsg}. Make sure the backend is running on http://localhost:3001 and you are authenticated with Salesforce.`);
+      }
     } finally {
       setCreateLoading(false);
     }
@@ -75,6 +140,20 @@ function Users() {
 
   return (
     <div style={{ padding: "20px" }}>
+      {!isSalesforceAuthed && (
+        <div style={{
+          backgroundColor: "#fff3cd",
+          border: "1px solid #ffc107",
+          color: "#856404",
+          padding: "15px",
+          borderRadius: "5px",
+          marginBottom: "20px"
+        }}>
+          <strong>⚠️ Salesforce Authentication Required</strong>
+          <p>You are not authenticated with Salesforce. Please <a href="/login" style={{ color: "#0056b3" }}>log in</a> to create users.</p>
+        </div>
+      )}
+
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "20px" }}>
         <div>
           <h2>Users (Real-time)</h2>
@@ -82,13 +161,14 @@ function Users() {
         </div>
         <button
           onClick={() => setShowCreateForm(!showCreateForm)}
+          disabled={!isSalesforceAuthed}
           style={{
             padding: "10px 20px",
-            backgroundColor: "#007bff",
+            backgroundColor: !isSalesforceAuthed ? "#6c757d" : "#007bff",
             color: "white",
             border: "none",
             borderRadius: "5px",
-            cursor: "pointer",
+            cursor: !isSalesforceAuthed ? "not-allowed" : "pointer",
             fontSize: "14px"
           }}
         >
@@ -153,7 +233,7 @@ function Users() {
                 Username:
               </label>
               <input
-                type="text"
+                type="email"
                 name="username"
                 value={newUser.username}
                 onChange={handleInputChange}
@@ -165,8 +245,11 @@ function Users() {
                   borderRadius: "4px",
                   fontSize: "14px"
                 }}
-                placeholder="Enter username (will be used for login)"
+                placeholder="Enter username (must be email format: user@example.com)"
               />
+              <small style={{ display: "block", marginTop: "5px", color: "#666", fontSize: "12px" }}>
+                Username must be in email format (e.g., user@example.com)
+              </small>
             </div>
 
             {createError && (

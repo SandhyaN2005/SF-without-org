@@ -27,9 +27,9 @@ const emailConfig = {
     user: process.env.EMAIL_USER,
     pass: process.env.EMAIL_PASSWORD
   },
-  connectionTimeout: 5000,
-  greetingTimeout: 5000,
-  socketTimeout: 5000,
+  connectionTimeout: 15000,
+  greetingTimeout: 15000,
+  socketTimeout: 15000,
 };
 
 const transporter = nodemailer.createTransport(emailConfig);
@@ -41,6 +41,9 @@ if (process.env.EMAIL_VERIFY_AT_STARTUP === 'true') {
   }).catch((error) => {
     console.warn('⚠️  Email server verification failed (startup will continue):', error.message);
   });
+} else {
+  console.log('ℹ️  Skipping SMTP verification at startup. Set EMAIL_VERIFY_AT_STARTUP=true to enable.');
+}
 
 app.get('/api/users/search', async (req, res) => {
   const conn = ensureSF(req, res);
@@ -58,9 +61,6 @@ app.get('/api/users/search', async (req, res) => {
     res.status(500).json({ error: 'Failed to search users' });
   }
 });
-} else {
-  console.log('ℹ️  Skipping SMTP verification at startup. Set EMAIL_VERIFY_AT_STARTUP=true to enable.');
-}
 
 // (moved) USER WORK STATUS BY NAME endpoint registered after middleware
 
@@ -423,7 +423,7 @@ app.get('/api/reports/task-work-status', async (req, res) => {
       .find({ Subject: { $like: `%${name}%` } })
       .sort({ LastModifiedDate: -1 })
       .limit(25)
-      .select('Id, Subject, Description, Priority, Status, ActivityDate, CreatedDate, LastModifiedDate, IsClosed, OwnerId, Owner.Name, Owner.Title, Owner.Department, Owner.Email, Owner.IsActive');
+      .select('Id, Subject, Description, Priority, Status, ActivityDate, CreatedDate, LastModifiedDate, IsClosed, OwnerId, Owner.Name, Owner.Title, Owner.Email, Owner.IsActive');
 
     if (!tasks || tasks.length === 0) {
       return res.status(404).json({ error: 'No tasks found matching that name' });
@@ -436,7 +436,7 @@ app.get('/api/reports/task-work-status', async (req, res) => {
         id: top.OwnerId,
         name: top.Owner?.Name || 'Unknown',
         role: top.Owner?.Title || 'Not specified',
-        department: top.Owner?.Department || 'Not specified',
+        department: 'Not specified', // Removed Owner.Department as it's not available
         email: top.Owner?.Email || null,
         isActive: !!top.Owner?.IsActive,
         manager: null,
@@ -750,8 +750,15 @@ app.post('/api/ai/embedding', async (req, res) => {
       return res.status(400).json({ error: 'Text is required for embedding generation' });
     }
 
-    // Generate embedding using Ollama (LLaMA)
-    const embedding = await generateEmbedding(text);
+    let embedding;
+    try {
+      // Try to generate embedding using Ollama (LLaMA)
+      embedding = await generateEmbedding(text);
+    } catch (ollamaError) {
+      console.log('Falling back to server-side embedding generation:', ollamaError.message);
+      // Fallback: generate embedding on server side
+      embedding = generateServerSideEmbedding(text);
+    }
 
     res.json({ embedding });
 
@@ -761,16 +768,99 @@ app.post('/api/ai/embedding', async (req, res) => {
   }
 });
 
+// Server-side fallback embedding generation
+function generateServerSideEmbedding(text) {
+  const { cosineSimilarity } = require('./ai/similarity');
+  
+  // Preprocess text
+  const processedText = text.toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .split(' ')
+    .filter(word => word.length > 2)
+    .join(' ')
+    .trim();
+
+  if (!processedText) {
+    return new Array(384).fill(0);
+  }
+
+  const words = processedText.split(' ');
+  const embedding = new Array(384).fill(0);
+  const wordFreq = new Map();
+  
+  // Calculate word frequencies
+  words.forEach(word => {
+    wordFreq.set(word, (wordFreq.get(word) || 0) + 1);
+  });
+  
+  // Generate embedding with weighted word contributions
+  words.forEach((word, index) => {
+    const hash = hashCode(word);
+    const weight = Math.log(1 + wordFreq.get(word));
+    
+    for (let i = 0; i < embedding.length; i++) {
+      embedding[i] += weight * Math.sin(hash + i + index) / Math.sqrt(words.length);
+    }
+  });
+  
+  // Normalize the embedding
+  const magnitude = Math.sqrt(embedding.reduce((sum, val) => sum + val * val, 0));
+  return magnitude > 0 ? embedding.map(val => val / magnitude) : embedding;
+}
+
+// Hash function for server-side embedding
+function hashCode(str) {
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    const char = str.charCodeAt(i);
+    hash = ((hash << 5) - hash) + char;
+    hash = hash & hash;
+  }
+  return hash;
+}
+
+// Helper function to check if Ollama is available and has the required model
+async function checkOllamaAvailability() {
+  try {
+    const ollamaBaseUrl = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
+    const response = await fetch(`${ollamaBaseUrl}/api/tags`, {
+      method: 'GET',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      timeout: 5000
+    });
+
+    if (!response.ok) {
+      return false;
+    }
+
+    const data = await response.json();
+    const models = data.models || [];
+    return models.some(model => model.name.includes('llama'));
+  } catch (error) {
+    console.log('Ollama not available:', error.message);
+    return false;
+  }
+}
+
 // Helper function to generate embeddings using Ollama
 async function generateEmbedding(text) {
   try {
-    const response = await fetch(`${OLLAMA_BASE_URL}/api/embeddings`, {
+    const ollamaAvailable = await checkOllamaAvailability();
+    if (!ollamaAvailable) {
+      throw new Error('Ollama not available');
+    }
+
+    const ollamaBaseUrl = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
+    const response = await fetch(`${ollamaBaseUrl}/api/embeddings`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        model: 'llama2', // or your preferred LLaMA model
+        model: 'llama3', // Updated to better embedding model
         prompt: text,
       }),
     });
@@ -1013,12 +1103,10 @@ app.post('/api/tasks', async (req, res) => {
         try {
           console.log('📤 Attempting to send email via Salesforce...');
           const emailResult = await conn.sobject('SingleEmailMessage').create({
-            toAddresses: assignee.Email,
+            targetObjectId: assignee.Id,
             subject: emailSubject,
             htmlBody: emailTemplate,
-            saveAsActivity: false,
-            senderDisplayName: 'Task Manager',
-            useSignature: false
+            saveAsActivity: true
           });
           console.log('✅ Email sent successfully via Salesforce');
         } catch (sfError) {
@@ -1121,6 +1209,19 @@ app.post('/api/users', async (req, res) => {
     console.log('Username length:', username.length);
     console.log('Username format:', username);
 
+    // Validate input
+    if (!name || !email || !username) {
+      return res.status(400).json({ 
+        success: false, 
+        error: 'Name, email, and username are required' 
+      });
+    }
+
+    // Split name into first and last name
+    const nameParts = name.trim().split(' ');
+    const firstName = nameParts[0] || 'User';
+    const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : 'User';
+
     // First, let's check what fields are actually required for User object
     try {
       const describe = await conn.sobject("User").describe();
@@ -1132,7 +1233,8 @@ app.post('/api/users', async (req, res) => {
 
     // Try creating user with the most basic fields
     const userData = {
-      LastName: name,
+      FirstName: firstName,
+      LastName: lastName,
       Email: email,
       Username: username,
       Alias: username.substring(0, 8).toUpperCase(),
@@ -1144,58 +1246,104 @@ app.post('/api/users', async (req, res) => {
 
     console.log('User data to create:', userData);
 
-    const user = await conn.sobject("User").create(userData);
-
-    console.log('User created successfully:', user);
-    res.json({ success: true, user });
+    try {
+      const user = await conn.sobject("User").create(userData);
+      console.log('User created successfully:', user);
+      res.json({ success: true, user });
+    } catch (createErr) {
+      console.error("=== USER CREATION ERROR ===");
+      console.error("Error:", createErr);
+      console.error("Error code:", createErr.errorCode);
+      console.error("Error message:", createErr.message);
+      
+      // Try with a ProfileId if that's the issue or if license is exceeded
+      if (createErr.errorCode === 'REQUIRED_FIELD_MISSING' || createErr.message.includes('ProfileId') || createErr.errorCode === 'MALFORMED_ID' || createErr.errorCode === 'LICENSE_LIMIT_EXCEEDED') {
+        try {
+          console.log('Trying to get available profiles...');
+          const profiles = await conn.sobject("Profile")
+            .find({})
+            .limit(20)
+            .select('Id, Name');
+          
+          console.log('Available profiles:', profiles.map(p => p.Name));
+          
+          // Try different profiles, preferring those with lower license requirements
+          const preferredProfiles = [
+            'Chatter Free User',
+            'Chatter External User',
+            'Customer Community User',
+            'Customer Community Login User',
+            'Partner Community User',
+            'Authenticated Website',
+            'Site.com Contributor',
+            'Site.com Publisher',
+            'Analytics Cloud Integration User'
+          ];
+          
+          let selectedProfile = null;
+          
+          // First try preferred profiles
+          for (const profileName of preferredProfiles) {
+            const profile = profiles.find(p => p.Name === profileName);
+            if (profile) {
+              selectedProfile = profile;
+              console.log('Selected preferred profile:', profile.Name, 'ID:', profile.Id);
+              break;
+            }
+          }
+          
+          // If no preferred profile found, try any profile except System Administrator
+          if (!selectedProfile) {
+            for (const profile of profiles) {
+              if (profile.Name !== 'System Administrator') {
+                selectedProfile = profile;
+                console.log('Selected profile (not SysAdmin):', profile.Name, 'ID:', profile.Id);
+                break;
+              }
+            }
+          }
+          
+          // If still no profile, use the first one
+          if (!selectedProfile && profiles.length > 0) {
+            selectedProfile = profiles[0];
+            console.log('Using first available profile:', selectedProfile.Name, 'ID:', selectedProfile.Id);
+          }
+          
+          if (selectedProfile) {
+            const profileId = selectedProfile.Id;
+            
+            const userDataWithProfile = {
+              FirstName: firstName,
+              LastName: lastName,
+              Email: email,
+              Username: username,
+              Alias: username.substring(0, 8).toUpperCase(),
+              TimeZoneSidKey: "Asia/Kolkata",
+              LocaleSidKey: "en_US",
+              EmailEncodingKey: "UTF-8",
+              ProfileId: profileId,
+              LanguageLocaleKey: "en_US"
+            };
+            
+            console.log('Trying user creation with profile:', selectedProfile.Name);
+            
+            const user = await conn.sobject("User").create(userDataWithProfile);
+            console.log('✅ User created with profile:', selectedProfile.Name, user);
+            res.json({ success: true, user });
+            return;
+          }
+        } catch (profileErr) {
+          console.error('❌ Profile approach failed:', profileErr.message, 'Error code:', profileErr.errorCode);
+        }
+      }
+      
+      res.status(500).json({ success: false, error: "Failed to create user", details: createErr.message });
+    }
 
   } catch (err) {
-    console.error("=== USER CREATION ERROR ===");
+    console.error("=== OUTER ERROR ===");
     console.error("Error:", err);
-    console.error("Error code:", err.errorCode);
-    console.error("Error message:", err.message);
-    console.error("Full error object:", JSON.stringify(err, null, 2));
-    
-    // Try with a ProfileId if that's the issue
-    if (err.errorCode === 'REQUIRED_FIELD_MISSING' || err.message.includes('ProfileId') || err.errorCode === 'MALFORMED_ID') {
-      try {
-        console.log('Trying to get available profiles...');
-        const profiles = await conn.sobject("Profile")
-          .find({})
-          .limit(3)
-          .select('Id, Name');
-        
-        console.log('Available profiles:', profiles);
-        
-        if (profiles.length > 0) {
-          const profileId = profiles[0].Id;
-          console.log('Using profile:', profiles[0].Name, 'ID:', profileId);
-          
-          const userDataWithProfile = {
-            LastName: name,
-            Email: email,
-            Username: username,
-            Alias: username.substring(0, 8).toUpperCase(),
-            TimeZoneSidKey: "Asia/Kolkata",
-            LocaleSidKey: "en_US",
-            EmailEncodingKey: "UTF-8",
-            ProfileId: profileId,
-            LanguageLocaleKey: "en_US"
-          };
-          
-          console.log('Trying with profile data:', userDataWithProfile);
-          
-          const user = await conn.sobject("User").create(userDataWithProfile);
-          console.log('User created with profile:', user);
-          res.json({ success: true, user });
-          return;
-        }
-      } catch (profileErr) {
-        console.error('Profile approach failed:', profileErr);
-      }
-    }
-    
-    res.status(500).json({ error: "Failed to create user", details: err.message });
+    res.status(500).json({ success: false, error: "Failed to create user", details: err.message });
   }
 });
 
@@ -1232,30 +1380,84 @@ app.get('/ai/summary', async (req, res) => {
       GROUP BY Status
     `);
 
-    // Calculate summary
+    console.log('=== TASK STATUS BREAKDOWN ===');
+    console.log('Raw records from Salesforce:');
+    result.records.forEach(r => console.log(`  Status: "${r.Status}" | Count: ${r.total}`));
+
+    // Calculate summary - ensure EVERY task is counted
     const summary = {
       totalTasks: 0,
       completedTasks: 0,
       pendingTasks: 0,
       inProgressTasks: 0,
+      notStartedTasks: 0,
       overdueTasks: 0
     };
 
-    // Process task counts
+    // Track which tasks went into which category for debugging
+    const categoryMap = {};
+
+    // Process task counts - normalize status values
     result.records.forEach(record => {
       summary.totalTasks += record.total;
-      const status = (record.Status || '').toLowerCase();
+      const status = (record.Status || '').toLowerCase().trim();
+      const originalStatus = record.Status || '';
       
-      if (status.includes('completed')) {
+      let category = 'OTHER';
+      
+      if (status === 'completed') {
         summary.completedTasks += record.total;
-      } else if (status.includes('pending') || status.includes('not started')) {
+        category = 'COMPLETED';
+      } else if (status === 'pending') {
         summary.pendingTasks += record.total;
-      } else if (status.includes('in progress') || status.includes('working')) {
+        category = 'PENDING';
+      } else if (status === 'in progress') {
         summary.inProgressTasks += record.total;
-      } else if (status.includes('overdue') || status.includes('late')) {
-        summary.overdueTasks += record.total;
+        category = 'IN_PROGRESS';
+      } else if (status === 'not started') {
+        summary.notStartedTasks += record.total;
+        category = 'NOT_STARTED';
+      } else {
+        // Log unknown statuses
+        console.log(`  ⚠️ Unknown status: "${originalStatus}" (${record.total} tasks) - adding to Pending`);
+        summary.pendingTasks += record.total;
+        category = 'PENDING_OTHER';
       }
+      
+      categoryMap[originalStatus] = category;
+      console.log(`  "${originalStatus}" → ${category} (+${record.total})`);
     });
+
+    console.log('=== SUMMARY RESULTS ===');
+    console.log(`Total Tasks: ${summary.totalTasks}`);
+    console.log(`├─ Completed: ${summary.completedTasks}`);
+    console.log(`├─ Pending: ${summary.pendingTasks}`);
+    console.log(`├─ In Progress: ${summary.inProgressTasks}`);
+    console.log(`├─ Not Started: ${summary.notStartedTasks}`);
+    console.log(`└─ SUM: ${summary.completedTasks + summary.pendingTasks + summary.inProgressTasks + summary.notStartedTasks}`);
+    
+    if (summary.totalTasks !== (summary.completedTasks + summary.pendingTasks + summary.inProgressTasks + summary.notStartedTasks)) {
+      console.error(`❌ MISMATCH: Total (${summary.totalTasks}) != Sum of categories (${summary.completedTasks + summary.pendingTasks + summary.inProgressTasks + summary.notStartedTasks})`);
+    } else {
+      console.log('✅ All tasks accounted for');
+    }
+
+    // Get overdue tasks: tasks with ActivityDate < today AND status != "Completed"
+    // Calculate overdue tasks on the client side with the fetched data
+    const allTasks = await conn.query(`
+      SELECT Id, Status, ActivityDate
+      FROM Task
+      WHERE Status != 'Completed'
+    `);
+    
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    
+    summary.overdueTasks = allTasks.records.filter(task => {
+      if (!task.ActivityDate) return false;
+      const taskDate = new Date(task.ActivityDate);
+      return taskDate < today;
+    }).length;
 
     // Get total users
     const userResult = await conn.query(`
