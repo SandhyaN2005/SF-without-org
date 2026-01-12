@@ -1,25 +1,28 @@
 const express = require("express");
 const router = express.Router();
-const ollama = require("../../utils/ollamaClient");
+const { generateAIResponse } = require("../utils/geminiClient");
 
 router.post("/chat", async (req, res) => {
   try {
-    const { prompt } = req.body;
+    // Accept either `message` (frontend) or `prompt` (older clients)
+    const { message, prompt } = req.body;
+    const text = message || prompt;
+    
+    if (!text) {
+      return res.status(400).json({ error: "Message or prompt is required" });
+    }
 
-    const payload = {
-      model: "llama3.2",
-      prompt: prompt,
-      stream: false
-    };
-
-    const response = await ollama.post("/generate", payload);
+    const response = await generateAIResponse(text);
 
     res.json({
-      reply: response.data.response
+      reply: response
     });
   } catch (err) {
-    console.error("Ollama Error:", err);
-    res.status(500).json({ error: "AI processing failed" });
+    console.error("AI Error:", err);
+    res.status(500).json({ 
+      error: "AI processing failed",
+      details: process.env.NODE_ENV === 'development' ? err.message : undefined
+    });
   }
 });
 

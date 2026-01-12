@@ -1,13 +1,26 @@
 const axios = require("axios");
 
-async function generateWithLlama(prompt) {
-  const response = await axios.post("http://localhost:11434/api/generate", {
-    model: "llama3.2",
-    prompt: prompt,
-    stream: false,
-  });
+const HUGGINGFACE_API_KEY = process.env.HUGGINGFACE_API_KEY;
+const HUGGINGFACE_MODEL = process.env.HUGGINGFACE_MODEL || "mistralai/Mistral-7B-Instruct-v0.1";
+const HUGGINGFACE_API_URL = `https://api-inference.huggingface.co/models/${HUGGINGFACE_MODEL}`;
 
-  return response.data.response;
+async function generateWithLlama(prompt) {
+  const response = await axios.post(HUGGINGFACE_API_URL, 
+    { inputs: prompt },
+    {
+      headers: {
+        Authorization: `Bearer ${HUGGINGFACE_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      timeout: 60000,
+    }
+  );
+
+  // Extract text from Hugging Face response format
+  if (Array.isArray(response.data) && response.data[0]?.generated_text) {
+    return response.data[0].generated_text;
+  }
+  return response.data[0]?.generated_text || response.data.generated_text || "";
 }
 
 /* ============================

@@ -1,6 +1,7 @@
 // =========================
 //  SERVER CONFIG & IMPORTS
 // =========================
+require('dotenv').config(); // Load environment variables FIRST
 const express = require('express');
 const cors = require('cors');
 const jsforce = require('jsforce');
@@ -10,9 +11,8 @@ const session = require('express-session');
 const crypto = require('crypto');
 const helmet = require('helmet');
 const morgan = require('morgan');
-const { Ollama } = require('ollama');
 const nodemailer = require('nodemailer');
-require('dotenv').config();
+const { generateAIResponse, generateEmbedding } = require('./utils/geminiClient');
 
 // Initialize Express app early so routes below can register
 const app = express();
@@ -88,8 +88,6 @@ async function sendEmailWithNodemailer({ to, subject, html, text }) {
   }
 }
 
-// Initialize Ollama
-const ollama = new Ollama({ host: 'http://localhost:11434' });
 
 // ENV CONFIG
 const ALLOWED_ORIGIN = process.env.CORS_ORIGIN || 'http://localhost:3000';
@@ -167,39 +165,7 @@ let salesforceConnection = null;
 // =========================
 //  AI HELPER FUNCTIONS
 // =========================
-async function generateAIResponse(conn, message) {
-  try {
-    const response = await ollama.chat({
-      model: 'llama3.1',
-      messages: [
-        {
-          role: 'system',
-          content: 'You are a helpful Salesforce assistant. Provide concise and helpful responses about Salesforce data.'
-        },
-        {
-          role: 'user',
-          content: message
-        }
-      ]
-    });
-    
-    return response.message?.content || "I couldn't generate a response. Please try again.";
-  } catch (error) {
-    console.error('AI Error:', error);
-    // Fallback to simple responses if Ollama fails
-    const lowerMessage = message.toLowerCase();
-    
-    if (lowerMessage.includes('task') && lowerMessage.includes('create')) {
-      return "To create a new task, please provide the task details including subject, due date, and priority.";
-    } else if (lowerMessage.includes('help')) {
-      return "I can help you with:\n• Task information\n• Creating tasks\n• Updating task status\n• Finding contacts\n• General Salesforce queries";
-    } else if (lowerMessage.includes('hello') || lowerMessage.includes('hi')) {
-      return "Hello! How can I assist you with your Salesforce data today?";
-    }
-    
-    return "I'm having trouble connecting to the AI service. Please try again later.";
-  }
-}
+// generateAIResponse is now imported from huggingfaceClient.js
 
 // Create fresh JSForce connection
 const createConnection = () => {
@@ -752,10 +718,10 @@ app.post('/api/ai/embedding', async (req, res) => {
 
     let embedding;
     try {
-      // Try to generate embedding using Ollama (LLaMA)
+      // Generate embedding using Hugging Face
       embedding = await generateEmbedding(text);
-    } catch (ollamaError) {
-      console.log('Falling back to server-side embedding generation:', ollamaError.message);
+    } catch (error) {
+      console.error('Error generating embedding:', error);
       // Fallback: generate embedding on server side
       embedding = generateServerSideEmbedding(text);
     }
@@ -820,66 +786,10 @@ function hashCode(str) {
   return hash;
 }
 
-// Helper function to check if Ollama is available and has the required model
-async function checkOllamaAvailability() {
-  try {
-    const ollamaBaseUrl = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
-    const response = await fetch(`${ollamaBaseUrl}/api/tags`, {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      timeout: 5000
-    });
 
-    if (!response.ok) {
-      return false;
-    }
 
-    const data = await response.json();
-    const models = data.models || [];
-    return models.some(model => model.name.includes('llama'));
-  } catch (error) {
-    console.log('Ollama not available:', error.message);
-    return false;
-  }
-}
-
-// Helper function to generate embeddings using Ollama
-async function generateEmbedding(text) {
-  try {
-    const ollamaAvailable = await checkOllamaAvailability();
-    if (!ollamaAvailable) {
-      throw new Error('Ollama not available');
-    }
-
-    const ollamaBaseUrl = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
-    const response = await fetch(`${ollamaBaseUrl}/api/embeddings`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: 'llama3', // Updated to better embedding model
-        prompt: text,
-      }),
-    });
-
-    if (!response.ok) {
-      throw new Error(`Ollama API error: ${response.status}`);
-    }
-
-    const data = await response.json();
-    return data.embedding;
-  } catch (error) {
-    console.error('Error calling Ollama API:', error);
-    throw error;
-  }
-}
-
-// CREATE USER (Salesforce API needs special permissions)
-// Get all active users
-app.get('/api/users', async (req, res) => {
+// AI Embedding endpoint for task similarity
+app.post('/api/ai/embedding', async (req, res) => {
   const conn = ensureSF(req, res);
   if (!conn) return;
 
@@ -1668,7 +1578,23 @@ app.get('/ai/insights', async (req, res) => {
   }
 });
 
-// AI Chat
+// Simple AI Chat (no auth required)
+app.post('/ai/simple-chat', async (req, res) => {
+  const { message } = req.body;
+  if (!message) {
+    return res.status(400).json({ error: 'Message is required' });
+  }
+
+  try {
+    const response = await generateAIResponse(message);
+    res.json({ reply: response });
+  } catch (error) {
+    console.error('Error in AI chat:', error);
+    res.status(500).json({ error: 'Failed to process chat message' });
+  }
+});
+
+// AI Chat (requires Salesforce)
 app.post('/ai/chat', async (req, res) => {
   const conn = ensureSF(req, res);
   if (!conn) return;
@@ -1679,8 +1605,196 @@ app.post('/ai/chat', async (req, res) => {
   }
 
   try {
-    const response = await generateAIResponse(conn, message);
+    const rawMsg = (message || '').trim();
+    const msg = rawMsg.toLowerCase();
+
+    // 1) Pull a status breakdown for fallback and totals
+    const statusBreakdown = await conn.query(`
+      SELECT Status, COUNT(Id) total
+      FROM Task
+      GROUP BY Status
+    `);
+
+    const summary = {
+      totalTasks: 0,
+      completedTasks: 0,
+      pendingTasks: 0,
+      inProgressTasks: 0,
+      notStartedTasks: 0
+    };
+
+    statusBreakdown.records.forEach(record => {
+      const count = record.total || 0;
+      summary.totalTasks += count;
+      const status = (record.Status || '').toLowerCase().trim();
+
+      if (status === 'completed') summary.completedTasks += count;
+      else if (status === 'pending') summary.pendingTasks += count;
+      else if (status === 'in progress' || status === 'inprogress' || status === 'in-progress') summary.inProgressTasks += count;
+      else if (status === 'not started') summary.notStartedTasks += count;
+      else summary.pendingTasks += count; // other/unknown -> pending bucket
+    });
+
+    // 2) Detect more complex intents: user filter, priority, date ranges, list requests
+    const filters = [];
+    let whereClauses = [];
+    let listLimit = 5; // default for listing
+    let listRequested = false;
+
+    // User filter: "for user Alice" or "assigned to Alice"
+    const userMatch = msg.match(/(?:for user|assigned to|by user|for) ([a-z0-9 \-\.']{2,50})/i);
+    let userIdFilter = null;
+    if (userMatch) {
+      const name = userMatch[1].trim();
+      console.log('AI chat: resolving user name:', name);
+      try {
+        const users = await conn.sobject('User').find({ Name: { $like: `%${name}%` } }).select('Id, Name');
+        if (Array.isArray(users) && users.length > 0) {
+          userIdFilter = users[0].Id;
+          whereClauses.push(`OwnerId = '${userIdFilter}'`);
+        } else {
+          console.log('AI chat: no matching user found for', name);
+        }
+      } catch (e) {
+        console.error('AI chat user lookup error:', e.message);
+      }
+    }
+
+    // Priority filter: can be phrased as "priority high" or "high priority"
+    const priorityMatch = msg.match(/(?:priority\s*(?:is\s*)?(high|medium|low))|(?:\b(high|medium|low)\s+priority\b)/i);
+    if (priorityMatch) {
+      const priority = (priorityMatch[1] || priorityMatch[2]).toLowerCase();
+      whereClauses.push(`Priority = '${priority.charAt(0).toUpperCase() + priority.slice(1)}'`);
+    }
+
+    // Date range detection
+    const now = new Date();
+    let dateFrom = null;
+    let dateTo = null;
+
+    if (msg.includes('today')) {
+      const d = new Date();
+      dateFrom = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+      dateTo = new Date(dateFrom);
+    } else if (msg.includes('this week')) {
+      const d = new Date();
+      const day = d.getDay();
+      const diff = d.getDate() - day + (day === 0 ? -6 : 1); // Monday start
+      dateFrom = new Date(d.setDate(diff));
+      dateFrom.setHours(0,0,0,0);
+      dateTo = new Date();
+      dateTo.setHours(23,59,59,999);
+    } else if (msg.includes('last week')) {
+      const d = new Date();
+      const day = d.getDay();
+      const diffToLastMonday = d.getDate() - day - 6;
+      dateFrom = new Date(d.setDate(diffToLastMonday));
+      dateFrom.setHours(0,0,0,0);
+      dateTo = new Date(dateFrom);
+      dateTo.setDate(dateTo.getDate() + 6);
+      dateTo.setHours(23,59,59,999);
+    } else if (msg.includes('this month')) {
+      const d = new Date();
+      dateFrom = new Date(d.getFullYear(), d.getMonth(), 1);
+      dateTo = new Date(); dateTo.setHours(23,59,59,999);
+    } else {
+      // match last N days
+      const lastNDays = msg.match(/last (\d{1,3}) days?/i);
+      if (lastNDays) {
+        const n = parseInt(lastNDays[1], 10);
+        dateFrom = new Date(); dateFrom.setDate(dateFrom.getDate() - n);
+        dateFrom.setHours(0,0,0,0);
+      }
+    }
+
+    if (dateFrom) {
+      const isoFrom = dateFrom.toISOString().split('T')[0];
+      whereClauses.push(`ActivityDate >= ${isoFrom}`);
+    }
+    if (dateTo) {
+      const isoTo = dateTo.toISOString().split('T')[0];
+      whereClauses.push(`ActivityDate <= ${isoTo}`);
+    }
+
+    // Overdue / status filters
+    if (msg.includes('overdue')) {
+      whereClauses.push(`Status != 'Completed'`);
+      whereClauses.push('ActivityDate < TODAY');
+    }
+
+    if (msg.includes('completed')) {
+      whereClauses.push(`Status = 'Completed'`);
+    }
+
+    if (/\b(in progress|inprogress|in-progress)\b/.test(msg)) {
+      whereClauses.push(`(Status = 'In Progress' OR Status = 'InProgress' OR Status = 'In-Progress')`);
+    }
+
+    if (msg.includes('pending')) {
+      whereClauses.push(`Status = 'Pending'`);
+    }
+
+    // List requests: include verbs like name, which, what are, list, show, give me
+    if (/\b(list|show|give me|what are|which|name)\b/i.test(msg) && /\b(tasks?|task names?)\b/i.test(msg)) {
+      listRequested = true;
+      const topN = msg.match(/top (\d{1,2})/i);
+      if (topN) listLimit = parseInt(topN[1], 10);
+      // If user asked specifically for overdue tasks and a list, ensure overdue clause present
+      if (msg.includes('overdue')) {
+        // already added above
+      }
+    }
+
+    // Debugging: log decision state before choosing metric vs custom query
+    const simpleMetric = /^(how many|count of|number of)\b/.test(msg) || /\bhow many\b/.test(msg);
+    console.log('AI chat decision debug:', { msg: rawMsg, simpleMetric, listRequested, whereClauses, dateFrom: !!dateFrom, dateTo: !!dateTo, priorityFilter: !!priorityMatch, userFilter: !!userIdFilter });
+
+    if (simpleMetric && !listRequested && whereClauses.length === 0) {
+      // use summary
+      if (msg.includes('total')) return res.json({ reply: `There are ${summary.totalTasks} tasks in total.` });
+      if (msg.includes('overdue')) return res.json({ reply: `There are ${summary.pendingTasks} overdue tasks (non-completed tasks with past ActivityDate).` });
+      if (msg.includes('completed')) return res.json({ reply: `There are ${summary.completedTasks} completed tasks.` });
+      if (msg.includes('pending')) return res.json({ reply: `There are ${summary.pendingTasks} pending tasks.` });
+      if (msg.includes('in progress')) return res.json({ reply: `There are ${summary.inProgressTasks} in-progress tasks.` });
+    }
+
+    // Build WHERE clause for custom filters
+    const whereClause = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
+    // If a list is requested, return top tasks
+    if (listRequested) {
+      const listQuery = `SELECT Id, Subject, Status, Priority, ActivityDate, Owner.Name FROM Task ${whereClause} ORDER BY ActivityDate ASC LIMIT ${listLimit}`;
+      console.log('AI chat executing list query:', listQuery);
+      const listRes = await conn.query(listQuery);
+      const rows = (listRes.records || []).slice(0, listLimit).map(r => {
+        return `${r.Subject || 'No subject'} — ${r.Status || 'Unknown'} — ${r.Priority || 'None'} — ${r.Owner?.Name || 'Unassigned'} — Due: ${r.ActivityDate || 'No date'}`;
+      });
+      if (rows.length === 0) return res.json({ reply: 'No tasks matched your query.' });
+      return res.json({ reply: `Here are the top ${rows.length} tasks:
+
+${rows.join('\n')}` });
+    }
+
+    // If we have a custom WHERE clause and it's a counting question, run a count query
+    if ((simpleMetric || msg.includes('how many') || msg.includes('count')) && whereClause) {
+      const countQuery = `SELECT COUNT(Id) total FROM Task ${whereClause}`;
+      console.log('AI chat executing count query:', countQuery);
+      const countRes = await conn.query(countQuery);
+      const total = countRes.records[0]?.total || 0;
+      return res.json({ reply: `There are ${total} tasks matching your criteria.` });
+    }
+
+    // If none of the above matched, pass status breakdown + recent tasks as context to the AI
+    let contextText = 'Task counts by status:\n';
+    statusBreakdown.records.forEach(r => { contextText += `${r.Status}: ${r.total}\n`; });
+
+    // Also include an example list of 5 upcoming tasks to help the model reason
+    const exampleTasksRes = await conn.query(`SELECT Subject, Status, ActivityDate FROM Task ORDER BY ActivityDate ASC LIMIT 5`);
+    const exampleTasks = (exampleTasksRes.records || []).map(t => `${t.Subject} (${t.Status}) — Due: ${t.ActivityDate}`);
+
+    const response = await generateAIResponse(`${contextText}\nExample tasks:\n${exampleTasks.join('\n')}\nUser: ${rawMsg}`);
     res.json({ reply: response });
+
   } catch (error) {
     console.error('Error in AI chat:', error);
     res.status(500).json({ error: 'Failed to process chat message' });
